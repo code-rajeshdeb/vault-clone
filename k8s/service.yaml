@@ -1,0 +1,24 @@
+# =============================================================================
+# Service: Vault Clone — ClusterIP
+# =============================================================================
+# Exposes vault-clone within the cluster for the internal-tools gateway.
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-clone
+  namespace: vault-clone
+  labels:
+    app: vault-clone
+    app.kubernetes.io/name: vault-clone
+    app.kubernetes.io/component: frontend
+    app.kubernetes.io/part-of: vault-clone
+spec:
+  type: ClusterIP
+  selector:
+    app: vault-clone
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

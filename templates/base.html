@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Vault Clone{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Custom scrollbar */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: #f1f5f9; }
+    ::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+    /* Tree connector lines */
+    .tree-line { border-left: 1px solid #cbd5e1; }
+  </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+
+  <!-- Navigation -->
+  <nav class="bg-gray-900 text-white shadow-lg">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div class="flex items-center gap-6">
+        <a href="/browse" class="flex items-center gap-2 font-bold text-lg">
+          <span>🔐</span> Vault Clone
+        </a>
+        <a href="/browse" class="text-sm text-gray-300 hover:text-white transition-colors
+            {% if '/browse' in request.url.path %}text-white font-medium{% endif %}">
+          Browse
+        </a>
+      </div>
+      <div class="flex items-center gap-4 text-sm text-gray-400">
+        {% if cache and cache.last_sync %}
+          <span title="Last sync: {{ cache.last_sync.strftime('%Y-%m-%d %H:%M:%S UTC') }}">
+            {% if cache.is_syncing %}
+              🔄 Syncing...
+            {% elif cache.sync_error %}
+              ⚠️ Sync error
+            {% else %}
+              ✅ Synced
+            {% endif %}
+          </span>
+          <span>{{ cache.path_count }} paths · {{ cache.key_count }} keys</span>
+        {% else %}
+          <span>⏳ Waiting for first sync...</span>
+        {% endif %}
+        {% if user %}
+          <span class="border-l border-gray-700 pl-4 text-gray-300" title="{{ user.email }}">
+            👤 {{ user.name or user.email.split('@')[0] }}
+          </span>
+          <a href="/auth/logout" class="text-gray-400 hover:text-white transition-colors" title="Sign out">
+            Logout
+          </a>
+        {% endif %}
+      </div>
+    </div>
+  </nav>
+
+  <!-- Content -->
+  <main class="max-w-7xl mx-auto px-4 py-6">
+    {% block content %}{% endblock %}
+  </main>
+
+  <!-- Footer -->
+  <footer class="max-w-7xl mx-auto px-4 py-4 text-center text-xs text-gray-400 border-t mt-8">
+    Vault Clone — Read-only redacted mirror of OpenBao production.
+    Values are redacted at sync time and never stored in plain text.
+  </footer>
+
+  <!-- Confirmation Modal (shared across all forms) -->
+  <div id="confirm-overlay" class="fixed inset-0 bg-black bg-opacity-50 z-50 hidden flex items-center justify-center">
+    <div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full mx-4 overflow-hidden">
+      <div class="bg-gray-900 text-white px-6 py-4">
+        <h3 class="text-lg font-bold">📋 Review Request</h3>
+        <p class="text-sm text-gray-300 mt-1">Confirm before sending for approval</p>
+      </div>
+      <div id="confirm-body" class="px-6 py-4 space-y-3 max-h-96 overflow-y-auto">
+        <!-- Populated by JS -->
+      </div>
+      <!-- Approver Team dropdown inside modal -->
+      <div id="confirm-team-section" class="px-6 pb-4 hidden">
+        <label class="block text-xs font-medium text-gray-600 mb-1">Approver Team <span class="text-red-500">*</span></label>
+        <select id="confirm-team-select"
+                class="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500 bg-white">
+          <option value="">— Select approver team —</option>
+        </select>
+      </div>
+      <div class="bg-gray-50 px-6 py-4 flex items-center justify-end gap-3 border-t">
+        <button type="button" onclick="hideConfirmation()"
+                class="px-4 py-2 text-sm text-gray-600 hover:text-gray-800 border rounded-lg hover:bg-gray-100 transition-colors">
+          ← Go Back
+        </button>
+        <button type="button" id="confirm-submit-btn" disabled
+                class="px-6 py-2.5 text-sm font-medium text-white bg-gray-400 rounded-lg cursor-not-allowed transition-colors">
+          ✅ Confirm &amp; Submit
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ---- Confirmation Modal ----
+    let _pendingFormId = null;
+
+    // Available teams (injected by Jinja)
+    const _teams = {{ teams | default([]) | tojson }};
+
+    function showConfirmation(formId, operation) {
+      const form = document.getElementById(formId);
+      if (!form) return;
+
+      // Check there's at least one enabled key_names input OR delete_keys
+      const enabledKeys = form.querySelectorAll('input[name="key_names"]:not([disabled])');
+      const deleteInputs = form.querySelectorAll('input[name="delete_keys"]');
+      if (enabledKeys.length === 0 && deleteInputs.length === 0) {
+        alert('No changes to submit. Edit an existing key, add a new key, or mark keys for deletion first.');
+        return;
+      }
+
+      if (!form.checkValidity()) {
+        form.reportValidity();
+        return;
+      }
+
+      _pendingFormId = formId;
+      const body = document.getElementById('confirm-body');
+      const overlay = document.getElementById('confirm-overlay');
+      const teamSection = document.getElementById('confirm-team-section');
+      const teamSelect = document.getElementById('confirm-team-select');
+      const submitBtn = document.getElementById('confirm-submit-btn');
+
+      // Gather form data (only enabled inputs — disabled edit rows are excluded)
+      const path = form.querySelector('[name="vault_path"]')?.value || '(new path)';
+      const keyInputs = form.querySelectorAll('input[name="key_names"]:not([disabled])');
+      const keys = Array.from(keyInputs).map(i => i.value).filter(Boolean);
+      const delKeys = Array.from(deleteInputs).map(i => i.value).filter(Boolean);
+
+      // Determine operation label
+      const hasAddUpdate = keys.length > 0;
+      const hasDelete = delKeys.length > 0;
+      let opLabel;
+      if (hasAddUpdate && hasDelete) {
+        opLabel = '🔑 Add/Update + 🗑️ Delete Keys';
+      } else if (hasDelete) {
+        opLabel = '🗑️ Delete Keys';
+      } else {
+        const opLabels = {
+          'create-new-path': '📂 Create New Path',
+          'add-or-update-key': '🔑 Add / Update Key',
+          'update-key': '✏️ Update Existing Key',
+        };
+        opLabel = opLabels[operation] || operation;
+      }
+
+      // Detect which keys are NEW vs UPDATE
+      const existingKeys = [];
+      document.querySelectorAll('table tbody tr[id^="row-"]').forEach(row => {
+        const keyCell = row.querySelector('td:first-child code');
+        if (keyCell) existingKeys.push(keyCell.textContent.trim());
+      });
+
+      // Build summary HTML
+      let html = `
+        <div class="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3">
+          <div class="text-xs text-blue-600 uppercase font-medium mb-1">Operation</div>
+          <div class="font-bold text-blue-900">${opLabel}</div>
+        </div>
+        <div class="bg-gray-50 border border-gray-200 rounded-lg px-4 py-3">
+          <div class="text-xs text-gray-500 uppercase font-medium mb-1">Vault Path</div>
+          <code class="text-sm font-mono text-gray-800">${path}</code>
+        </div>`;
+
+      // Keys summary (add/update)
+      if (keys.length > 0) {
+        html += `<div class="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
+          <div class="text-xs text-amber-600 uppercase font-medium mb-2">Add / Update (${keys.length})</div>
+          <div class="space-y-1">`;
+        keys.forEach(k => {
+          const isExisting = existingKeys.includes(k);
+          if (operation === 'create-new-path') {
+            html += `<div class="flex items-center gap-2">
+              <span class="inline-block text-xs px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-medium">NEW</span>
+              <code class="text-sm font-mono bg-white px-2 py-0.5 rounded border">${k}</code>
+            </div>`;
+          } else {
+            const badge = isExisting
+              ? '<span class="inline-block text-xs px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-medium">UPDATE</span>'
+              : '<span class="inline-block text-xs px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-medium">NEW</span>';
+            html += `<div class="flex items-center gap-2">
+              ${badge}
+              <code class="text-sm font-mono bg-white px-2 py-0.5 rounded border">${k}</code>
+            </div>`;
+          }
+        });
+        html += `</div></div>`;
+      }
+
+      // Delete keys summary
+      if (delKeys.length > 0) {
+        html += `<div class="bg-red-50 border border-red-300 rounded-lg px-4 py-3">
+          <div class="text-xs text-red-600 uppercase font-medium mb-2">🗑️ Delete (${delKeys.length})</div>
+          <div class="space-y-1">`;
+        delKeys.forEach(k => {
+          html += `<div class="flex items-center gap-2">
+            <span class="inline-block text-xs px-1.5 py-0.5 rounded bg-red-200 text-red-800 font-medium">DELETE</span>
+            <code class="text-sm font-mono bg-white px-2 py-0.5 rounded border border-red-200 line-through text-red-600">${k}</code>
+          </div>`;
+        });
+        html += `</div>
+          <p class="text-xs text-red-500 mt-2 font-medium">⚠️ Deletion is irreversible after approval.</p>
+        </div>`;
+      }
+
+      html += `<p class="text-xs text-gray-500 mt-2">🔒 Secret values will be sent directly to the approval handler and are never stored in vault-clone.</p>`;
+
+      body.innerHTML = html;
+
+      // Populate team dropdown
+      if (_teams.length > 0) {
+        teamSelect.innerHTML = '<option value="">— Select approver team —</option>';
+        _teams.forEach(t => {
+          teamSelect.innerHTML += `<option value="${t}">${t}</option>`;
+        });
+        teamSection.classList.remove('hidden');
+        submitBtn.disabled = true;
+        submitBtn.className = 'px-6 py-2.5 text-sm font-medium text-white bg-gray-400 rounded-lg cursor-not-allowed transition-colors';
+      } else {
+        teamSection.classList.add('hidden');
+        submitBtn.disabled = false;
+        submitBtn.className = 'px-6 py-2.5 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 transition-colors';
+      }
+
+      // Enable submit when team is selected
+      teamSelect.onchange = function() {
+        if (this.value) {
+          submitBtn.disabled = false;
+          submitBtn.className = 'px-6 py-2.5 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 transition-colors';
+        } else {
+          submitBtn.disabled = true;
+          submitBtn.className = 'px-6 py-2.5 text-sm font-medium text-white bg-gray-400 rounded-lg cursor-not-allowed transition-colors';
+        }
+      };
+
+      overlay.classList.remove('hidden');
+
+      // Wire up submit button — inject team into form, then submit
+      submitBtn.onclick = function() {
+        if (submitBtn.disabled) return;
+        // Inject team value into the form as a hidden input
+        let teamInput = form.querySelector('input[name="team"]');
+        if (!teamInput) {
+          teamInput = document.createElement('input');
+          teamInput.type = 'hidden';
+          teamInput.name = 'team';
+          form.appendChild(teamInput);
+        }
+        teamInput.value = teamSelect.value;
+        form.submit();
+        overlay.classList.add('hidden');
+      };
+    }
+
+    function hideConfirmation() {
+      document.getElementById('confirm-overlay').classList.add('hidden');
+      _pendingFormId = null;
+    }
+
+    // Close on Escape key
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') hideConfirmation();
+    });
+  </script>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

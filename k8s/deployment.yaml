@@ -1,0 +1,186 @@
+# =============================================================================
+# Deployment: Vault Clone — Redacted Secret Browser
+# =============================================================================
+# Security-hardened deployment with 6-layer defense:
+#   1. Distroless image — no shell, kubectl exec impossible
+#   2. Pod security — readOnlyRootFilesystem, non-root, no capabilities
+#   3. Token isolation — memory-only tmpfs volume (never written to disk)
+#   4. No debug endpoints — only /health, browse, and add-key routes
+#   5. Passthrough add-key — values forwarded to approval-handler, never stored
+#   6. Network policy — egress limited to OpenBao + approval-handler
+#
+# Image source: infra-devops/vault-clone/
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault-clone
+  namespace: vault-clone
+  labels:
+    app: vault-clone
+    app.kubernetes.io/name: vault-clone
+    app.kubernetes.io/component: frontend
+    app.kubernetes.io/part-of: vault-clone
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: vault-clone
+  template:
+    metadata:
+      labels:
+        app: vault-clone
+        app.kubernetes.io/name: vault-clone
+        app.kubernetes.io/component: frontend
+        app.kubernetes.io/part-of: vault-clone
+    spec:
+      automountServiceAccountToken: false  # Not needed — no K8s API access
+
+      # =====================================================================
+      # Layer 2: Pod Security — Maximum Lockdown
+      # =====================================================================
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534         # nobody user
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+
+      # =====================================================================
+      # Layer 3: Token Isolation — Init container copies token to tmpfs
+      # =====================================================================
+      initContainers:
+        - name: fetch-token
+          image: alpine:3.18
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              cp /secret/openbao-token /token/vault-token
+              chmod 400 /token/vault-token
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: openbao-secret
+              mountPath: /secret
+              readOnly: true
+            - name: token-mem
+              mountPath: /token
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+
+      containers:
+        - name: vault-clone
+          image: REGION-docker.pkg.dev/YOUR_PROJECT/REPO/vault-clone:v0.1.13
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          env:
+            # Vault connection — token read from file, NOT env var
+            # /proc/1/environ shows nothing sensitive
+            - name: VAULT_ADDR
+              value: "https://vault.example.com"
+            - name: VAULT_TOKEN_FILE
+              value: "/token/vault-token"
+            - name: VAULT_MOUNT
+              value: "secret"
+            # Sync configuration
+            - name: SYNC_INTERVAL
+              value: "300"
+            - name: MAX_CONCURRENCY
+              value: "10"
+            # Approval handler for Add Key passthrough
+            - name: APPROVAL_HANDLER_URL
+              value: "https://approval-handler.example.com"
+            # Google OAuth SSO
+            - name: GOOGLE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: google-oauth-credentials
+                  key: client-id
+            - name: GOOGLE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: google-oauth-credentials
+                  key: client-secret
+            - name: GOOGLE_REDIRECT_URI
+              value: "https://vault-updater.example.com/auth/google/callback"
+            - name: ALLOWED_EMAIL_DOMAIN
+              value: "example.com"
+            - name: SESSION_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: google-oauth-credentials
+                  key: client-secret
+
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 30      # Allow first sync to complete
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # ==================================================================
+          # Layer 2: Container Security — No shell, no writes, no capabilities
+          # ==================================================================
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+          volumeMounts:
+            # Token from memory-only tmpfs (Layer 3)
+            - name: token-mem
+              mountPath: /token
+              readOnly: true
+
+      volumes:
+        # K8s Secret mounted for init container to copy from
+        - name: openbao-secret
+          secret:
+            secretName: openbao-readonly-token
+        # RAM-backed tmpfs — token never written to disk (Layer 3)
+        - name: token-mem
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi

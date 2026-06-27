@@ -1,0 +1,278 @@
+{% extends "base.html" %}
+{% block title %}Add Key — Vault Clone{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto">
+  <h1 class="text-2xl font-bold text-gray-800 mb-2">➕ Add Secret Keys</h1>
+  <p class="text-sm text-gray-500 mb-6">
+    Submit one or more key-value pairs for OpenBao production (max 10).
+    This will trigger a single Slack approval request before any keys are written.
+  </p>
+
+  {% if submitted %}
+  <div class="bg-green-50 border border-green-200 rounded-lg px-5 py-4 mb-6">
+    <div class="flex items-center gap-2">
+      <span class="text-green-600 text-lg">✅</span>
+      <div>
+        <p class="font-medium text-green-800">Request Submitted!</p>
+        <p class="text-sm text-green-700 mt-1">
+          Your key request has been sent for Slack approval. You'll be notified
+          when it's approved and written to OpenBao. The new keys will appear in
+          vault-clone within 5 minutes after approval.
+        </p>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if error %}
+  <div class="bg-red-50 border border-red-200 rounded-lg px-5 py-4 mb-6">
+    <div class="flex items-center gap-2">
+      <span class="text-red-600 text-lg">❌</span>
+      <div>
+        <p class="font-medium text-red-800">Submission Failed</p>
+        <p class="text-sm text-red-700 mt-1">{{ error }}</p>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  <form method="POST" action="/add-key" id="addkey-form" class="bg-white rounded-lg shadow p-6 space-y-5">
+
+    <!-- Email: auto-filled from SSO session, or manual entry if SSO not configured -->
+    {% if user %}
+    <input type="hidden" name="requester_email" value="{{ user.email }}">
+    <div class="text-sm text-gray-500 mb-2">
+      Submitting as <strong>{{ user.email }}</strong>
+    </div>
+    {% else %}
+    <div>
+      <label for="requester_email" class="block text-sm font-medium text-gray-700 mb-1">
+        Your Email
+      </label>
+      <input type="email" id="requester_email" name="requester_email" required
+             placeholder="your.name@example.com"
+             class="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <p class="text-xs text-gray-400 mt-1">Used to identify you in the Slack approval request.</p>
+    </div>
+    {% endif %}
+
+    <!-- Vault Path -->
+    <div>
+      <label for="vault_path" class="block text-sm font-medium text-gray-700 mb-1">
+        Vault Path
+      </label>
+      {% if locked %}
+        <input type="text" id="vault_path" name="vault_path" required
+               value="{{ prefill_path }}" readonly
+               class="w-full border rounded-lg px-3 py-2 text-sm font-mono bg-gray-100 text-gray-600 cursor-not-allowed">
+        <p class="text-xs text-gray-400 mt-1">
+          🔒 Path is locked — adding keys to existing path. <a href="/add-path" class="text-blue-500 hover:underline">Create a new path instead</a>.
+        </p>
+      {% else %}
+        <input type="text" id="vault_path" name="vault_path" required
+               value="{{ prefill_path }}"
+               list="path_suggestions"
+               placeholder="env/prod/my-service/database"
+               class="w-full border rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500">
+        <datalist id="path_suggestions">
+          {% for p in all_paths %}
+            <option value="{{ p }}">
+          {% endfor %}
+        </datalist>
+        <p class="text-xs text-gray-400 mt-1">
+          Select an existing path or type a new one. New paths will be created automatically.
+        </p>
+      {% endif %}
+    </div>
+
+    <!-- Existing keys warning -->
+    <div id="existing-keys-warning" class="hidden bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
+      <p class="text-sm text-amber-700">
+        ⚠️ <strong>Some keys already exist</strong> at this path. Those will be <strong>updated</strong> with new values.
+      </p>
+      <ul id="existing-keys-list" class="mt-1 text-xs text-amber-600 list-disc ml-5"></ul>
+    </div>
+
+    <!-- Key-Value Pairs -->
+    <div>
+      <div class="flex items-center justify-between mb-2">
+        <label class="block text-sm font-medium text-gray-700">
+          Key-Value Pairs
+        </label>
+        <span id="kv-count" class="text-xs text-gray-400">1 / 10</span>
+      </div>
+
+      <div id="kv-container" class="space-y-3">
+        <!-- Row 1 (always present, cannot be removed) -->
+        <div class="kv-row flex gap-2 items-start" data-index="0">
+          <div class="flex-1">
+            <input type="text" name="key_names" required
+                   placeholder="KEY_NAME"
+                   class="kv-key w-full border rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500">
+          </div>
+          <div class="flex-1">
+            <textarea name="key_values" required rows="1"
+                      placeholder="Secret value..."
+                      class="kv-value w-full border rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"></textarea>
+          </div>
+          <div class="w-8"></div>
+        </div>
+      </div>
+
+      <button type="button" id="add-kv-btn"
+              class="mt-3 inline-flex items-center gap-1 text-sm text-blue-600 hover:text-blue-800 font-medium transition-colors">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
+        </svg>
+        Add another key
+      </button>
+
+      <p class="text-xs text-gray-400 mt-1">
+        🔒 Values are sent directly to the approval handler and are <strong>never stored</strong> in vault-clone.
+      </p>
+    </div>
+
+    <!-- Warning -->
+    <div class="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3">
+      <p class="text-sm text-blue-700">
+        ℹ️ This will trigger a single approval request in Slack for all keys.
+        They will only be written to OpenBao production after an approver clicks "Approve".
+      </p>
+    </div>
+
+    <!-- Submit -->
+    <div class="flex items-center gap-3 pt-2">
+      <button type="button" onclick="showConfirmation('addkey-form', 'add-or-update-key')"
+              class="bg-green-600 text-white px-6 py-2.5 rounded-lg text-sm font-medium hover:bg-green-700 transition-colors">
+        Submit for Approval
+      </button>
+      <a href="/browse" class="text-gray-500 text-sm hover:text-gray-700 transition-colors">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const MAX_KV_PAIRS = 10;
+  const container = document.getElementById('kv-container');
+  const addBtn = document.getElementById('add-kv-btn');
+  const countDisplay = document.getElementById('kv-count');
+  const pathInput = document.getElementById('vault_path');
+  const warning = document.getElementById('existing-keys-warning');
+  const existingKeysList = document.getElementById('existing-keys-list');
+  let cachedPathKeys = {};  // Cache path → keys mapping
+
+  function getRowCount() {
+    return container.querySelectorAll('.kv-row').length;
+  }
+
+  function updateCount() {
+    const count = getRowCount();
+    countDisplay.textContent = `${count} / ${MAX_KV_PAIRS}`;
+    addBtn.style.display = count >= MAX_KV_PAIRS ? 'none' : '';
+  }
+
+  function addRow() {
+    if (getRowCount() >= MAX_KV_PAIRS) return;
+    const idx = getRowCount();
+    const row = document.createElement('div');
+    row.className = 'kv-row flex gap-2 items-start';
+    row.dataset.index = idx;
+    row.innerHTML = `
+      <div class="flex-1">
+        <input type="text" name="key_names" required
+               placeholder="KEY_NAME"
+               class="kv-key w-full border rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500">
+      </div>
+      <div class="flex-1">
+        <textarea name="key_values" required rows="1"
+                  placeholder="Secret value..."
+                  class="kv-value w-full border rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"></textarea>
+      </div>
+      <button type="button" onclick="removeRow(this)"
+              class="w-8 h-8 mt-1 flex items-center justify-center text-red-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+              title="Remove">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+        </svg>
+      </button>
+    `;
+    container.appendChild(row);
+    updateCount();
+    // Focus the new key input
+    row.querySelector('input[name="key_names"]').focus();
+    // Re-check existing keys
+    checkExisting();
+  }
+
+  function removeRow(btn) {
+    btn.closest('.kv-row').remove();
+    updateCount();
+    checkExisting();
+  }
+
+  addBtn.addEventListener('click', addRow);
+
+  // Check if any keys already exist when path or key names change
+  async function checkExisting() {
+    const path = pathInput.value.trim();
+    if (!path) {
+      warning.classList.add('hidden');
+      return;
+    }
+
+    // Fetch path keys (with simple cache)
+    let pathKeys = cachedPathKeys[path];
+    if (!pathKeys) {
+      try {
+        const resp = await fetch(`/api/path/${path}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          pathKeys = data.keys ? Object.keys(data.keys) : [];
+          cachedPathKeys[path] = pathKeys;
+        } else {
+          pathKeys = [];
+        }
+      } catch {
+        pathKeys = [];
+      }
+    }
+
+    // Check which entered keys already exist
+    const keyInputs = container.querySelectorAll('input[name="key_names"]');
+    const existingMatches = [];
+    keyInputs.forEach(input => {
+      const k = input.value.trim();
+      if (k && pathKeys.includes(k)) {
+        existingMatches.push(k);
+      }
+    });
+
+    if (existingMatches.length > 0) {
+      existingKeysList.innerHTML = existingMatches.map(k => `<li><code>${k}</code></li>`).join('');
+      warning.classList.remove('hidden');
+    } else {
+      warning.classList.add('hidden');
+    }
+  }
+
+  // Attach listeners
+  pathInput.addEventListener('change', () => {
+    cachedPathKeys = {};  // Clear cache on path change
+    checkExisting();
+  });
+
+  // Use event delegation for key inputs (since rows are dynamic)
+  container.addEventListener('change', (e) => {
+    if (e.target.matches('input[name="key_names"]')) checkExisting();
+  });
+  container.addEventListener('blur', (e) => {
+    if (e.target.matches('input[name="key_names"]')) checkExisting();
+  }, true);
+
+  // Initial count
+  updateCount();
+</script>
+{% endblock %}
